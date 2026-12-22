@@ -16,5 +16,8 @@ uv run --locked --no-sync python -m unittest discover -s tests -p 'test_*.py' -v
 - `test_repository_guards.py` pins the Git blob SHA of
   `.github/workflows/publish-prediction.yml`. Changing the publication hold
   requires an owner-approved update to that constant.
+- `test_notify_due.py` covers retrospective reminder eligibility (MPL-R02-3): a
+  prediction is listed only in a month after its inclusive window's final month.
+  Every month is passed explicitly; the tests never read the system clock.
 - These tests do not cover citation-file existence or claim-level source
   verification; the schema validators do not implement those checks.
