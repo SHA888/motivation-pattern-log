@@ -37,3 +37,6 @@ jobs:
       - name: Validate pattern files
         working-directory: scripts
         run: uv run validate_patterns.py ../patterns
+      - name: Run offline regression tests
+        working-directory: scripts
+        run: uv run --locked --no-sync python -m unittest discover -s tests -p 'test_*.py' -v
