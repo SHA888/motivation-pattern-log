@@ -18,8 +18,9 @@ import re
 import sys
 from pathlib import Path
 
-WINDOW_RE = re.compile(r"(\d{4})-Q([1-4]) through (\d{4})-Q([1-4])")
-MONTH_RE = re.compile(r"(\d{4})-(\d{2})")
+# ASCII digits only: in str patterns \d also matches other Unicode decimal digits.
+WINDOW_RE = re.compile(r"([0-9]{4})-Q([1-4]) through ([0-9]{4})-Q([1-4])")
+MONTH_RE = re.compile(r"([0-9]{4})-([0-9]{2})")
 WINDOW_FIELD_RE = re.compile(r"^-\s+\*\*Predicted window:\*\*\s+(.+)$", re.MULTILINE)
 STATUS_FIELD_RE = re.compile(r"^-\s+\*\*Status:\*\*\s+(\w+)$", re.MULTILINE)
 

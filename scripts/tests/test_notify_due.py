@@ -47,7 +47,7 @@ class NotifyDueCase(unittest.TestCase):
         stdout, _ = self.due(month)
         self.assertEqual(stdout, "", f"unexpected reminder output for {month}")
 
-    def assert_due_ids(self, month: str, expected: list[str]) -> str:
+    def assert_due_ids(self, month: str, expected: list[tuple[str, str]]) -> str:
         stdout, _ = self.due(month)
         self.assertTrue(stdout.startswith(f"{HEADING}{month}\n"), stdout)
         listed = [line for line in stdout.splitlines() if line.startswith("- [ ] ")]
@@ -205,6 +205,59 @@ class TestInvalidMonth(NotifyDueCase):
             with self.subTest(month=month):
                 result = run_cli(CLI, "--predictions-dir", str(self.dir), "--month", month)
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+
+# Non-ASCII Unicode decimal digits (category Nd) that Python's str-pattern \d
+# and int() both accept. Built from code points to keep this source ASCII-only.
+def _digit_table(zero: int) -> dict[int, int]:
+    return str.maketrans("0123456789", "".join(chr(zero + i) for i in range(10)))
+
+
+FULLWIDTH = _digit_table(0xFF10)
+ARABIC_INDIC = _digit_table(0x0660)
+DEVANAGARI = _digit_table(0x0966)
+
+
+class TestNonAsciiDigits(NotifyDueCase):
+    """REV-001: canonical dates must use ASCII digits 0-9 only."""
+
+    def test_rev001_non_ascii_month_rejected(self) -> None:
+        self.add(1, "2025-Q1 through 2025-Q2")
+        for label, table in (
+            ("fullwidth", FULLWIDTH),
+            ("arabic-indic", ARABIC_INDIC),
+            ("devanagari", DEVANAGARI),
+        ):
+            for month in ("2026-10".translate(table), "2026-1" + "0".translate(table)):
+                with self.subTest(digits=label, month=month):
+                    result = run_cli(CLI, "--predictions-dir", str(self.dir), "--month", month)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("--month", result.stderr)
+
+    def test_rev001_non_ascii_window_not_eligible(self) -> None:
+        ascii_window = "2025-Q1 through 2025-Q2"
+        for label, table in (
+            ("fullwidth", FULLWIDTH),
+            ("arabic-indic", ARABIC_INDIC),
+            ("devanagari", DEVANAGARI),
+        ):
+            for window in (
+                ascii_window.translate(table),
+                "2025-Q1 through " + "2025".translate(table) + "-Q2",
+                "2025-Q1 through 2025-Q" + "2".translate(table),
+            ):
+                with self.subTest(digits=label, window=window):
+                    self._tmp.cleanup()
+                    self._tmp = tempfile.TemporaryDirectory()
+                    self.dir = Path(self._tmp.name)
+                    self.add(1, window)
+                    self.assert_not_due("2030-01")
+
+    def test_rev001_ascii_control_still_eligible(self) -> None:
+        window = "2025-Q1 through 2025-Q2"
+        stem = self.add(1, window)
+        self.assert_due_ids("2030-01", [(stem, window)])
 
 
 class TestMixedDirectory(NotifyDueCase):
