@@ -1,15 +1,23 @@
 """Draft a prediction from a month of signal digests.
 
 Reads every signals/YYYY-Www.md digest whose ISO-week Monday falls in the prior
-calendar month (or a single --digest-file), ranks candidate patterns by how many
-of those weeks activated them, and calls the Claude API to produce one prediction
-file in the repo schema. Output goes to stdout by default; redirect or use --out
-to write directly.
+calendar month (UTC), ranks candidate patterns by how many of those weeks
+activated them, and calls the Claude API to produce one prediction file in the
+repo schema. Output goes to stdout by default; redirect or use --out to write
+directly.
+
+Freshness gate (fail-closed): every weekly digest expected for the prior month
+must exist in signals/ as a regular, readable, non-empty UTF-8 file, or the
+script exits nonzero before ranking, context loading, sequence allocation or any
+API call. There is no fallback to an older digest. --digest-file narrows the
+input to one of those expected files and passes the same gate; it cannot select
+an older, future or out-of-tree file. The gate checks file availability only,
+not source coverage or content quality.
 
 Usage:
     cd scripts
     uv run --env-file ../.env draft_prediction.py
-    uv run --env-file ../.env draft_prediction.py --digest-file ../signals/2026-W21.md
+    uv run --env-file ../.env draft_prediction.py --digest-file ../signals/YYYY-Www.md
     uv run --env-file ../.env draft_prediction.py --activation 2 --out ../predictions/
 
 Environment:
@@ -18,11 +26,12 @@ Environment:
 """
 
 import argparse
+import calendar
 import os
 import re
 import sys
 from collections import Counter
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import anthropic
@@ -100,13 +109,17 @@ No marketing language.}
 """
 
 
-def find_latest_digest(signals_dir: Path) -> Path:
-    digests = sorted(
-        f for f in signals_dir.glob("????-W??.md") if not f.name.startswith("TEMPLATE")
-    )
-    if not digests:
-        raise FileNotFoundError(f"No digest files found in {signals_dir}")
-    return digests[-1]
+# Canonical weekly digest filename, ASCII digits only.
+DIGEST_NAME_RE = re.compile(r"([0-9]{4})-W([0-9]{2})\.md")
+
+
+class DigestGateError(Exception):
+    """Raised when prior-month digest inputs fail the freshness gate."""
+
+
+def utc_today() -> date:
+    """Current date in UTC. The only clock read; tests patch this function."""
+    return datetime.now(UTC).date()
 
 
 def prior_month(today: date) -> tuple[int, int]:
@@ -117,25 +130,83 @@ def prior_month(today: date) -> tuple[int, int]:
     return year, month
 
 
-def find_month_digests(signals_dir: Path, year: int, month: int) -> list[Path]:
-    """Return digests whose ISO-week Monday falls in the given calendar month.
+def expected_week_labels(year: int, month: int) -> list[str]:
+    """ISO week labels (YYYY-Www) for every Monday in the given calendar month.
 
-    Filenames are ISO year-week (YYYY-Www). A week is assigned to the month
-    containing its Monday, so a week straddling a month boundary counts toward
-    whichever month its Monday lands in. Returned chronologically.
+    A week belongs to the month containing its ISO-week Monday. The ISO year can
+    differ from the calendar year (e.g. Monday 2024-12-30 is 2025-W01).
+    Returned in chronological order.
     """
-    dated: list[tuple[date, Path]] = []
-    for f in signals_dir.glob("????-W??.md"):
-        if f.name.startswith("TEMPLATE"):
-            continue
-        m = re.match(r"(\d{4})-W(\d{2})\.md$", f.name)
-        if not m:
-            continue
-        monday = date.fromisocalendar(int(m.group(1)), int(m.group(2)), 1)
-        if monday.year == year and monday.month == month:
-            dated.append((monday, f))
-    dated.sort()
-    return [f for _, f in dated]
+    labels = []
+    for day in range(1, calendar.monthrange(year, month)[1] + 1):
+        d = date(year, month, day)
+        if d.weekday() == calendar.MONDAY:
+            iso = d.isocalendar()
+            labels.append(f"{iso.year:04d}-W{iso.week:02d}")
+    return labels
+
+
+def digest_file_problem(path: Path) -> str | None:
+    """Return why `path` is not a usable digest file, or None if it is usable."""
+    if path.is_symlink():
+        return "symlink"
+    if not path.exists():
+        return "missing"
+    if not path.is_file():
+        return "not a regular file"
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return "unreadable"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "not valid UTF-8"
+    if not text.strip():
+        return "empty"
+    return None
+
+
+def select_month_digests(signals_dir: Path, today: date) -> list[Path]:
+    """Return the complete prior-month digest set for `today`, or raise DigestGateError."""
+    year, month = prior_month(today)
+    labels = expected_week_labels(year, month)
+    problems = []
+    for label in labels:
+        reason = digest_file_problem(signals_dir / f"{label}.md")
+        if reason:
+            problems.append(f"{label} ({reason})")
+    if problems:
+        raise DigestGateError(
+            f"target month {year}-{month:02d} expects {', '.join(labels)}; "
+            f"unavailable: {', '.join(problems)}"
+        )
+    return [signals_dir / f"{label}.md" for label in labels]
+
+
+def select_explicit_digest(signals_dir: Path, digest_file: Path, today: date) -> list[Path]:
+    """Validate a --digest-file choice against the same gate, or raise DigestGateError."""
+    year, month = prior_month(today)
+    name = digest_file.name
+    m = DIGEST_NAME_RE.fullmatch(name)
+    if not m:
+        raise DigestGateError(f"--digest-file {name!r} is not a canonical YYYY-Www.md name")
+    try:
+        date.fromisocalendar(int(m.group(1)), int(m.group(2)), 1)
+    except ValueError:
+        raise DigestGateError(f"--digest-file {name!r} is not a valid ISO week") from None
+    if digest_file.is_symlink():
+        raise DigestGateError(f"--digest-file {name!r} is a symlink")
+    if digest_file.parent.resolve() != signals_dir.resolve():
+        raise DigestGateError(f"--digest-file {name!r} is not directly inside {signals_dir}")
+    expected = expected_week_labels(year, month)
+    if name.removesuffix(".md") not in expected:
+        raise DigestGateError(
+            f"--digest-file {name!r} is not one of the expected digests for target month "
+            f"{year}-{month:02d} ({', '.join(expected)})"
+        )
+    select_month_digests(signals_dir, today)
+    return [signals_dir / name]
 
 
 def rank_patterns(digest_paths: list[Path]) -> tuple[list[str], Counter]:
@@ -393,7 +464,10 @@ def main() -> None:
         "--digest-file",
         type=Path,
         default=None,
-        help="Single signals digest .md file (overrides the prior-month window)",
+        help=(
+            "Use only this one of the prior month's expected signals/YYYY-Www.md digests; "
+            "the full prior-month set must still pass the freshness gate"
+        ),
     )
     parser.add_argument(
         "--activation",
@@ -421,21 +495,16 @@ def main() -> None:
     signals_dir = args.repo_root / "signals"
     predictions_dir = args.repo_root / "predictions"
 
-    today = date.today()
+    today = utc_today()
 
-    if args.digest_file:
-        digest_paths = [args.digest_file]
-    else:
-        year, month = prior_month(today)
-        digest_paths = find_month_digests(signals_dir, year, month)
-        if not digest_paths:
-            fallback = find_latest_digest(signals_dir)
-            print(
-                f"INFO: no digests with an ISO-week Monday in {year}-{month:02d}; "
-                f"falling back to latest digest {fallback.name}",
-                file=sys.stderr,
-            )
-            digest_paths = [fallback]
+    try:
+        if args.digest_file:
+            digest_paths = select_explicit_digest(signals_dir, args.digest_file, today)
+        else:
+            digest_paths = select_month_digests(signals_dir, today)
+    except DigestGateError as exc:
+        print(f"ERROR: digest freshness gate blocked drafting: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     digest_filenames = [p.name for p in digest_paths]
     digest_text = "\n\n---\n\n".join(
