@@ -19,5 +19,12 @@ uv run --locked --no-sync python -m unittest discover -s tests -p 'test_*.py' -v
 - `test_notify_due.py` covers retrospective reminder eligibility (MPL-R02-3): a
   prediction is listed only in a month after its inclusive window's final month.
   Every month is passed explicitly; the tests never read the system clock.
+- `test_draft_prediction_freshness.py` covers the prior-month digest freshness
+  gate (MPL-R02-4). Positive cases call only the pure selection helpers;
+  blocked cases drive `main()` with fail-on-call doubles, so no test drafts a
+  prediction, builds a model client or makes an API call. Filesystem metadata
+  and path-resolution errors are simulated or provoked in temporary trees and
+  must surface as gate diagnostics. The gate checks file availability, not
+  source coverage or content quality.
 - These tests do not cover citation-file existence or claim-level source
   verification; the schema validators do not implement those checks.

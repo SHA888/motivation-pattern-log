@@ -10,7 +10,7 @@ on:
         required: false
         default: '1'
       digest_file:
-        description: 'Single digest filename in signals/ (e.g. 2026-W21.md). Overrides the monthly window.'
+        description: "Optional: one of the prior month's expected digest filenames in signals/ (YYYY-Www.md). The full prior-month set must still pass the freshness gate; older, future or out-of-tree files are rejected."
         required: false
         default: ''
 
@@ -39,15 +39,17 @@ jobs:
         working-directory: scripts
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Inputs are passed as data, never interpolated into the script body.
+          INPUT_ACTIVATION: ${{ github.event.inputs.activation || '1' }}
+          INPUT_DIGEST_FILE: ${{ github.event.inputs.digest_file }}
         run: |
-          DIGEST_ARG=""
-          if [ -n "${{ github.event.inputs.digest_file }}" ]; then
-            DIGEST_ARG="--digest-file ../signals/${{ github.event.inputs.digest_file }}"
+          args=(--activation "$INPUT_ACTIVATION" --out ../predictions/)
+          if [ -n "$INPUT_DIGEST_FILE" ]; then
+            args+=(--digest-file "../signals/$INPUT_DIGEST_FILE")
           fi
-          uv run draft_prediction.py \
-            --activation "${{ github.event.inputs.activation || '1' }}" \
-            --out ../predictions/ \
-            $DIGEST_ARG
+          # draft_prediction.py enforces the freshness gate for both modes and
+          # exits nonzero when blocked, which fails this step and skips the PR.
+          uv run draft_prediction.py "${args[@]}"
 
       - name: Check prediction was written
         id: check
