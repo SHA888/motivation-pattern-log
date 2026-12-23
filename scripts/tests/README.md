@@ -26,5 +26,9 @@ uv run --locked --no-sync python -m unittest discover -s tests -p 'test_*.py' -v
   and path-resolution errors are simulated or provoked in temporary trees and
   must surface as gate diagnostics. The gate checks file availability, not
   source coverage or content quality.
+- `test_audit_signal_archive.py` covers the offline, metadata-only archive audit
+  CLI (MPL-R02-5). Fixtures are neutral synthetic JSON (empty objects as signal
+  entries) and placeholder Markdown; one test reads only the aggregate fields of
+  the canonical W21-W31 pairs. Source coverage is always reported as unknown.
 - These tests do not cover citation-file existence or claim-level source
   verification; the schema validators do not implement those checks.
