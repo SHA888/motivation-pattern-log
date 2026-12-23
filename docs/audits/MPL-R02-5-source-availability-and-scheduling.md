@@ -19,10 +19,20 @@ All evidence is read-only:
 
 - **Canonical archive.** `scripts/audit_signal_archive.py` was run offline against
   `signals/` in a checkout of the pinned main commit, with an explicit range
-  `--start 2026-W21 --end 2026-W52`. The CLI reads only top-level aggregate fields.
-  It never reads signal entries, source names or Markdown text. Canonical status
-  comes from the pinned tree, not from the CLI, which reports the directory exactly
-  as supplied.
+  `--start 2026-W21 --end 2026-W52`. Canonical status comes from the pinned tree,
+  not from the CLI, which reports the directory exactly as supplied.
+- **Reading versus inspecting.** The CLI reads the full bytes of each expected file,
+  because UTF-8 validity, emptiness and JSON syntax can only be checked that way.
+  It parses the raw JSON as a whole, then inspects only the top-level aggregate
+  fields; `signals` is used only for its type and length. It never inspects or
+  emits entry content, identifiers, source names, Markdown text or exception text.
+  Its output and this report carry only file names, status and reason codes,
+  aggregate values, and the validated `week` and `fetched_at` values.
+- **Strict path and value rules.** The CLI refuses an archive path with a symlink in
+  any component, ancestors included, however the path is spelled. Metadata `week`
+  values must be real ISO weeks. `fetched_at` must be an extended ISO-8601 date-time
+  with a `T` separator, seconds, at most six fraction digits and a `Z` or `±HH:MM`
+  offset. All 29 archives below meet these rules.
 - **Pending digest PRs.** Each open `digest/*` PR head was fetched as a read-only
   git object. Its `signals/` tree was extracted to a scratch directory outside the
   repository and audited one week at a time with the same CLI. No branch was
@@ -321,8 +331,10 @@ producing run is manual rather than scheduled, and even that is unconfirmed.
   as having complete sources.
 - **Run-to-week identity** for W21–W39 is proximity only, because the logs have
   expired.
-- **Content not inspected.** The Markdown digests are checked only as readable,
-  nonempty UTF-8. Their analytical content is not audited.
+- **Content not inspected.** The Markdown digests are read only to confirm they are
+  readable, nonempty UTF-8. Their analytical content is not audited.
+- **Path checks are point-in-time.** The CLI checks the archive path once, before
+  reading. A path changed by another process while the audit runs is out of scope.
 
 ## 6. Prospective design recommendation (not implemented)
 

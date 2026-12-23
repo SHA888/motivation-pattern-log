@@ -59,7 +59,8 @@ def _snapshot(root: Path) -> dict[str, bytes | str | None]:
 class AuditCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        # Resolved, so a platform temp dir under a symlinked ancestor stays valid.
+        self.root = Path(self._tmp.name).resolve()
         self.archive = self.root / "archive"
         self.archive.mkdir()
 
@@ -83,7 +84,7 @@ class AuditCase(unittest.TestCase):
             self.write_raw(label)
             self.write_md(label)
 
-    def run_audit(self, start: str, end: str, archive: Path | None = None) -> dict:
+    def run_audit(self, start: str, end: str, archive: Path | str | None = None) -> dict:
         stdout, stderr = io.StringIO(), io.StringIO()
         argv = ["--archive-dir", str(archive or self.archive), "--start", start, "--end", end]
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -685,6 +686,242 @@ class TestNoSideEffects(AuditCase):
             "feedparser",
         ):
             self.assertNotIn(module, imported)
+
+
+class TestArchivePathSymlinks(AuditCase):
+    """REV-001: no symlink anywhere in the archive path, in any spelling."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_pair("2026-W10")
+        self.link = self.root / "link"
+        self.link.symlink_to(self.archive)
+        (self.root / "parent-link").symlink_to(self.root)
+
+    def assert_rejected(self, path: str, expected: str) -> None:
+        with mock.patch.object(aud.os, "open", side_effect=AssertionError("file opened")):
+            stderr = self.run_invocation_error(
+                "--archive-dir", path, "--start", "2026-W10", "--end", "2026-W10"
+            )
+        self.assertIn(expected, stderr)
+
+    def test_rev001_final_symlink_spellings(self) -> None:
+        for suffix in ("", "/", "/.", "/./", "//", "/./."):
+            with self.subTest(suffix=suffix):
+                self.assert_rejected(str(self.link) + suffix, "archive directory is a symlink")
+
+    def test_rev001_ancestor_symlink(self) -> None:
+        for path in (
+            self.root / "parent-link" / "archive",
+            self.link / ".",
+            self.root / "parent-link" / "link",
+        ):
+            with self.subTest(path=str(path)):
+                expected = "symlinked ancestor" if "parent-link" in str(path) else "is a symlink"
+                self.assert_rejected(str(path), expected)
+        self.assert_rejected(
+            str(self.root / "parent-link" / "archive") + "/.", "symlinked ancestor"
+        )
+
+    def test_rev001_dotdot_through_symlink_rejected(self) -> None:
+        for path in (
+            f"{self.link}/../archive",
+            f"{self.link}/..",
+            f"{self.root}/parent-link/archive/..",
+        ):
+            with self.subTest(path=path):
+                self.assert_rejected(path, "symlinked ancestor")
+
+    def test_rev001_dotdot_through_real_directories_accepted(self) -> None:
+        # The documented form: run from scripts/ with --archive-dir ../signals.
+        (self.root / "scripts").mkdir()
+        original = os.getcwd()
+        with contextlib.chdir(self.root / "scripts"):
+            for spelling in ("../archive", "../archive/", "../scripts/../archive/."):
+                with self.subTest(spelling=spelling):
+                    report = self.run_audit("2026-W10", "2026-W10", spelling)
+                    self.assertEqual(report["weeks"][0]["pair_status"], "present")
+            self.assert_rejected("../link/", "archive directory is a symlink")
+            self.assert_rejected("../parent-link/archive", "symlinked ancestor")
+        self.assertEqual(os.getcwd(), original)
+        report = self.run_audit("2026-W10", "2026-W10", Path(f"{self.archive}/../archive"))
+        self.assertEqual(report["weeks"][0]["pair_status"], "present")
+
+    def test_rev001_relative_ancestor_symlink(self) -> None:
+        original = os.getcwd()
+        with contextlib.chdir(self.root):
+            self.assert_rejected("parent-link/archive/", "symlinked ancestor")
+            self.assert_rejected("./link/.", "archive directory is a symlink")
+            report = self.run_audit("2026-W10", "2026-W10", Path("archive"))
+            self.assertEqual(report["archive_dir"], "archive")
+        self.assertEqual(os.getcwd(), original)
+
+    def test_rev001_real_directory_spellings_accepted(self) -> None:
+        for spelling in (
+            str(self.archive),
+            f"{self.archive}/",
+            f"{self.archive}/.",
+            f"{self.archive}/./",
+        ):
+            with self.subTest(spelling=spelling):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    code = aud.main(
+                        ["--archive-dir", spelling, "--start", "2026-W10", "--end", "2026-W10"]
+                    )
+                self.assertEqual(code, 0)
+                report = json.loads(stdout.getvalue())
+                self.assertEqual(report["archive_dir"], spelling)
+                self.assertEqual(report["weeks"][0]["pair_status"], "present")
+
+    def test_rev001_cli_rejects_trailing_slash_symlink(self) -> None:
+        result = run_cli(
+            "audit_signal_archive.py", "--archive-dir", f"{self.link}/",
+            "--start", "2026-W10", "--end", "2026-W10",
+        )  # fmt: skip
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("archive directory is a symlink", result.stderr)
+
+
+class TestStrictMetadataSyntax(AuditCase):
+    """REV-002: metadata week must be a real ISO week; timestamps strictly ISO-8601."""
+
+    def meta_for(self, **overrides) -> dict:
+        self.write_raw("2026-W10", raw_record("2026-W10", **overrides))
+        self.write_md("2026-W10")
+        return self.week("2026-W10")["metadata"]
+
+    def test_rev002_impossible_metadata_weeks(self) -> None:
+        for value in ("2025-W53", "2026-W00", "2026-W54", "2026-W99", "0000-W01"):
+            with self.subTest(value=value):
+                meta = self.meta_for(week=value)
+                self.assertIn("week_not_real_iso_week", meta["issues"])
+                self.assertNotIn("week_filename_mismatch", meta["issues"])
+                self.assertIsNone(meta["week"])
+                self.assertIsNone(meta["week_matches_filename"])
+                self.assertEqual(meta["status"], "issues")
+
+    def test_rev002_real_week_53_metadata_accepted(self) -> None:
+        self.write_raw("2026-W53", raw_record("2026-W53"))
+        self.write_md("2026-W53")
+        meta = self.week("2026-W53")["metadata"]
+        self.assertEqual(meta["week"], "2026-W53")
+        self.assertEqual(meta["status"], "consistent")
+
+    def assert_timestamp_rejected(self, value: str, code: str) -> None:
+        meta = self.meta_for(fetched_at=value)
+        self.assertIn(code, meta["issues"])
+        for field in (
+            "fetched_at",
+            "fetched_at_utc",
+            "fetched_at_utc_iso_week",
+            "fetched_at_utc_week_matches_filename",
+        ):
+            self.assertIsNone(meta[field], field)
+        self.assertEqual(meta["status"], "issues")
+
+    def test_rev002_malformed_separators_and_forms(self) -> None:
+        cases = {
+            "space-separator": "2026-03-02 07:00:00+00:00",
+            "underscore-separator": "2026-03-02_07:00:00+00:00",
+            "lowercase-t": "2026-03-02t07:00:00+00:00",
+            "lowercase-z": "2026-03-02T07:00:00z",
+            "slash-date": "2026/03/02T07:00:00+00:00",
+            "compact-basic": "20260302T070000Z",
+            "week-date": "2026-W10-1T07:00:00+00:00",
+            "no-seconds": "2026-03-02T07:00+00:00",
+            "offset-without-colon": "2026-03-02T07:00:00+0000",
+            "offset-with-seconds": "2026-03-02T07:00:00+00:00:00",
+            "seven-fraction-digits": "2026-03-02T07:00:00.1234567+00:00",
+            "comma-fraction": "2026-03-02T07:00:00,5+00:00",
+            "trailing-space": "2026-03-02T07:00:00+00:00 ",
+            "date-only": "2026-03-02",
+        }
+        for label, value in cases.items():
+            with self.subTest(case=label):
+                self.assert_timestamp_rejected(value, "fetched_at_invalid")
+
+    def test_rev002_naive_timestamps(self) -> None:
+        for value in ("2026-03-02T07:00:00", "2026-03-02T07:00:00.642648"):
+            with self.subTest(value=value):
+                self.assert_timestamp_rejected(value, "fetched_at_not_timezone_aware")
+
+    def test_rev002_impossible_values(self) -> None:
+        for value in (
+            "2026-02-30T07:00:00+00:00",
+            "2026-13-02T07:00:00+00:00",
+            "2026-03-02T24:00:00+00:00",
+            "2026-03-02T07:60:00+00:00",
+            "2026-03-02T07:00:60+00:00",
+            "2026-03-02T07:00:00+24:00",
+            "2026-03-02T07:00:00+05:60",
+        ):
+            with self.subTest(value=value):
+                self.assert_timestamp_rejected(value, "fetched_at_impossible_date_time")
+
+    def test_rev002_utc_overflow_is_a_diagnostic(self) -> None:
+        self.assert_timestamp_rejected("9999-12-31T23:00:00-05:00", "fetched_at_invalid")
+
+    def test_rev002_accepted_forms(self) -> None:
+        for value, utc in (
+            ("2026-03-02T07:00:00Z", "2026-03-02T07:00:00+00:00"),
+            ("2026-03-02T07:00:00.642648+00:00", "2026-03-02T07:00:00.642648+00:00"),
+            ("2026-03-02T16:00:00.5+09:00", "2026-03-02T07:00:00.500000+00:00"),
+            ("2026-03-02T02:00:00-05:00", "2026-03-02T07:00:00+00:00"),
+        ):
+            with self.subTest(value=value):
+                meta = self.meta_for(fetched_at=value)
+                self.assertEqual(meta["fetched_at"], value)
+                self.assertEqual(meta["fetched_at_utc"], utc)
+                self.assertEqual(meta["status"], "consistent")
+
+
+class TestMaximumWeek(AuditCase):
+    """REV-003: iteration never computes a date past the requested end."""
+
+    def test_rev003_9999_w52_single(self) -> None:
+        report = self.run_audit("9999-W52", "9999-W52")
+        self.assertEqual(
+            [(w["label"], w["monday"]) for w in report["weeks"]], [("9999-W52", "9999-12-27")]
+        )
+        self.assertEqual(report["weeks"][0]["pair_status"], "missing")
+
+    def test_rev003_range_ending_at_maximum(self) -> None:
+        report = self.run_audit("9999-W50", "9999-W52")
+        self.assertEqual(
+            [w["label"] for w in report["weeks"]], ["9999-W50", "9999-W51", "9999-W52"]
+        )
+        self.assertEqual(report["summary"]["expected_weeks"], 3)
+
+    def test_rev003_cli_maximum_and_beyond(self) -> None:
+        ok = run_cli(
+            "audit_signal_archive.py", "--archive-dir", str(self.archive),
+            "--start", "9999-W52", "--end", "9999-W52",
+        )  # fmt: skip
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertNotIn("Traceback", ok.stderr)
+        beyond = self.run_invocation_error(
+            "--archive-dir", str(self.archive), "--start", "9999-W52", "--end", "9999-W53"
+        )
+        self.assertIn("--end", beyond)
+
+    def test_rev003_full_range_from_minimum_is_bounded(self) -> None:
+        mondays = aud.expected_mondays((9998, 1), (9999, 52))
+        self.assertEqual(mondays[0], aud.date(9997, 12, 29))  # 9998-W01
+        self.assertEqual(mondays[-1], aud.date(9999, 12, 27))
+        self.assertEqual(len(mondays), 53 + 52)  # 9998 has 53 ISO weeks
+
+
+class TestReadVersusInspect(unittest.TestCase):
+    """Documentation distinguishes reading file bytes from inspecting or emitting content."""
+
+    def test_docstring_and_limitations(self) -> None:
+        doc = aud.__doc__
+        self.assertIn("bytes of each expected file are read in full", doc)
+        self.assertIn("never inspected", doc)
+        self.assertNotIn("never reads signal entries", doc)
+        self.assertTrue(any("file bytes are read" in item for item in aud.LIMITATIONS))
 
 
 class TestPinnedCanonicalArchive(unittest.TestCase):

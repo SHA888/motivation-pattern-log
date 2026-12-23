@@ -4,7 +4,17 @@ Read-only, offline, metadata-only. For every ISO week label in an explicit
 inclusive range, reports whether the supplied directory holds the direct raw
 file `YYYY-Www-raw.json` and the Markdown digest `YYYY-Www.md`, and checks the
 raw file's top-level aggregate fields. It never lists the directory, never
-follows symlinks, never reads signal entries, and never writes anything.
+follows symlinks (in the archive path or for the files), and never writes
+anything.
+
+Reading versus inspecting: the bytes of each expected file are read in full,
+because UTF-8 validity, emptiness and JSON syntax can only be checked that way,
+and the raw JSON is parsed as a whole. Only the top-level aggregate fields are
+then inspected; `signals` is used only for its type and length. Entry content,
+identifiers, source names and Markdown text are never inspected, and no record
+content or exception text is emitted: output carries only file names, status and
+reason codes, the aggregate values, and the `week` and `fetched_at` values when
+they pass validation.
 
 What it does NOT establish:
 - Canonical provenance. The directory is reported exactly as supplied; whether
@@ -16,6 +26,8 @@ What it does NOT establish:
   as unknown. A present, metadata-consistent pair is not verified in content
   or coverage.
 - Content validity of the Markdown digest (only readable nonempty UTF-8).
+- Protection against the archive path being changed while the audit runs; the
+  path is checked once, up front.
 
 Usage:
     cd scripts
@@ -35,6 +47,11 @@ from datetime import UTC, date, datetime, timedelta
 
 REPORT_SCHEMA = "mpl-signal-archive-audit/1"
 WEEK_LABEL_RE = re.compile(r"([0-9]{4})-W([0-9]{2})")
+# Extended-format ISO-8601 date-time with a "T" separator, seconds, optional 1-6
+# fraction digits and a mandatory "Z" or +HH:MM/-HH:MM offset. ASCII digits only.
+_DATE_TIME = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T(?P<hour>[0-9]{2}):[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+TIMESTAMP_RE = re.compile(_DATE_TIME + r"(?:Z|[+-](?P<off_h>[0-9]{2}):(?P<off_m>[0-9]{2}))")
+NAIVE_TIMESTAMP_RE = re.compile(_DATE_TIME)
 COUNT_FIELDS = ("sources_scanned", "total_fetched", "new_signals")
 OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
@@ -45,7 +62,9 @@ LIMITATIONS = (
     "attempted, successful-empty and failed source states and the configured-source "
     "denominator are not recorded in this schema and are reported as unknown",
     "a present, metadata-consistent pair is not verified in content or coverage",
-    "signal entries, identifiers, source names and Markdown text are not inspected",
+    "file bytes are read to check UTF-8 and JSON syntax, but only top-level aggregate "
+    "fields are inspected; entry content, identifiers, source names and Markdown text "
+    "are not inspected or emitted",
 )
 
 
@@ -86,25 +105,47 @@ def expected_mondays(start: tuple[int, int], end: tuple[int, int]) -> list[date]
     last = date.fromisocalendar(*end, 1)
     if first > last:
         raise InvocationError("range start is after range end")
-    mondays = []
-    current = first
-    while current <= last:
-        mondays.append(current)
-        current += timedelta(days=7)
-    return mondays
+    # Count first, so no date past `last` is ever computed (9999-W52 is the maximum).
+    count = (last - first).days // 7 + 1
+    return [first + timedelta(weeks=i) for i in range(count)]
 
 
-def check_archive_dir(path: str) -> None:
+def check_archive_dir(path: str) -> str:
+    """Return the absolute archive path after checking it holds no symlink anywhere.
+
+    The path is walked one component at a time from the root (absolute paths) or
+    the physical working directory (relative paths). Every named component, the
+    final one and all ancestors, must be a real directory checked with lstat(),
+    so a symlink cannot be reached through a parent, a trailing "/" or a "/."
+    suffix. "." and empty components are skipped. ".." steps to the parent of a
+    component already verified to be a real directory, so lexical and actual
+    resolution agree ("link/.." is rejected at "link").
+    """
+    if not path:
+        raise InvocationError("archive directory is empty")
     try:
-        mode = os.lstat(path).st_mode
-    except FileNotFoundError:
-        raise InvocationError("archive directory does not exist") from None
-    except (OSError, ValueError):
-        raise InvocationError("archive directory metadata could not be read") from None
-    if stat.S_ISLNK(mode):
-        raise InvocationError("archive directory is a symlink")
-    if not stat.S_ISDIR(mode):
-        raise InvocationError("archive directory is not a directory")
+        current = os.sep if os.path.isabs(path) else os.getcwd()
+    except OSError:
+        raise InvocationError("working directory could not be read") from None
+    parts = [part for part in path.split(os.sep) if part not in ("", ".")]
+    for index, part in enumerate(parts):
+        if part == "..":
+            current = os.path.dirname(current)
+            continue
+        current = os.path.join(current, part)
+        try:
+            mode = os.lstat(current).st_mode
+        except FileNotFoundError:
+            raise InvocationError("archive directory does not exist") from None
+        except (OSError, ValueError):
+            raise InvocationError("archive directory metadata could not be read") from None
+        if stat.S_ISLNK(mode):
+            if index == len(parts) - 1:
+                raise InvocationError("archive directory is a symlink")
+            raise InvocationError("archive directory path contains a symlinked ancestor")
+        if not stat.S_ISDIR(mode):
+            raise InvocationError("archive directory is not a directory")
+    return current
 
 
 def read_regular_file(path: str) -> tuple[str, str | None, bytes | None]:
@@ -187,6 +228,14 @@ def _count(root: dict, field: str, issues: list[str]) -> int | None:
     return None
 
 
+def _is_real_week(label: str) -> bool:
+    try:
+        parse_week_label(label)
+    except ValueError:
+        return False
+    return True
+
+
 def check_metadata(root: dict | None, label: str) -> dict:
     """Validate top-level aggregate fields; never inspects signal entries."""
     meta: dict = {
@@ -218,6 +267,8 @@ def check_metadata(root: dict | None, label: str) -> dict:
         issues.append("week_missing")
     elif not isinstance(root["week"], str) or not WEEK_LABEL_RE.fullmatch(root["week"]):
         issues.append("week_not_canonical")
+    elif not _is_real_week(root["week"]):
+        issues.append("week_not_real_iso_week")
     else:
         meta["week"] = root["week"]
         meta["week_matches_filename"] = root["week"] == label
@@ -228,11 +279,19 @@ def check_metadata(root: dict | None, label: str) -> dict:
         issues.append("fetched_at_missing")
     elif not isinstance(root["fetched_at"], str) or not root["fetched_at"].isascii():
         issues.append("fetched_at_invalid")
+    elif not (ts := TIMESTAMP_RE.fullmatch(root["fetched_at"])):
+        if NAIVE_TIMESTAMP_RE.fullmatch(root["fetched_at"]):
+            issues.append("fetched_at_not_timezone_aware")
+        else:
+            issues.append("fetched_at_invalid")
+    elif int(ts["hour"]) > 23 or int(ts["off_h"] or 0) > 23 or int(ts["off_m"] or 0) > 59:
+        # fromisoformat() would roll 24:00:00 or a +05:60 offset over silently.
+        issues.append("fetched_at_impossible_date_time")
     else:
         try:
             parsed = datetime.fromisoformat(root["fetched_at"])
         except ValueError:
-            issues.append("fetched_at_invalid")
+            issues.append("fetched_at_impossible_date_time")
         else:
             if parsed.utcoffset() is None:
                 issues.append("fetched_at_not_timezone_aware")
@@ -290,13 +349,13 @@ def pair_status(raw: str, markdown: str) -> str:
 
 def audit(archive_dir: str, start: tuple[int, int], end: tuple[int, int]) -> dict:
     mondays = expected_mondays(start, end)
-    check_archive_dir(archive_dir)
+    directory = check_archive_dir(archive_dir)
     weeks = []
     for monday in mondays:
         label = week_label(monday)
         raw_name, md_name = f"{label}-raw.json", f"{label}.md"
-        raw, root = check_file(os.path.join(archive_dir, raw_name), parse_json=True)
-        markdown, _ = check_file(os.path.join(archive_dir, md_name), parse_json=False)
+        raw, root = check_file(os.path.join(directory, raw_name), parse_json=True)
+        markdown, _ = check_file(os.path.join(directory, md_name), parse_json=False)
         weeks.append(
             {
                 "label": label,
