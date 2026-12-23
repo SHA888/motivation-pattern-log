@@ -8,7 +8,9 @@ context loading, sequence allocation, the model client or any file write. No
 network, real credential or real signal/forecast content is used.
 """
 
+import ast
 import contextlib
+import errno
 import inspect
 import io
 import os
@@ -108,10 +110,34 @@ class FreshnessCase(unittest.TestCase):
 class TestStaleFallbackRemoved(FreshnessCase):
     """F01: the baseline fell back to the newest digest (W31); that path is gone."""
 
+    # Names and literals of the baseline fallback path (blob 0b551c3).
+    FALLBACK_SELECTORS = ("find_latest_digest", "find_month_digests")
+    FALLBACK_LITERALS = ("falling back to latest digest", "????-W??.md")
+
     def test_f01_fallback_selector_removed(self) -> None:
-        self.assertFalse(hasattr(dp, "find_latest_digest"))
-        self.assertFalse(hasattr(dp, "find_month_digests"))
-        self.assertNotIn("fall", inspect.getsource(dp.main).lower())
+        for name in self.FALLBACK_SELECTORS:
+            with self.subTest(name=name):
+                self.assertFalse(hasattr(dp, name))
+
+    def test_f01_main_calls_only_gated_selectors(self) -> None:
+        tree = ast.parse(inspect.getsource(dp.main))
+        called = {
+            node.func.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+        self.assertLessEqual({"select_explicit_digest", "select_month_digests"}, called)
+        self.assertFalse(called & set(self.FALLBACK_SELECTORS))
+
+    def test_f01_no_fallback_literals_in_module(self) -> None:
+        literals = {
+            node.value
+            for node in ast.walk(ast.parse(inspect.getsource(dp)))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        for literal in self.FALLBACK_LITERALS:
+            with self.subTest(literal=literal):
+                self.assertFalse(any(literal in value for value in literals))
 
     def test_f01_baseline_stale_dates_now_block(self) -> None:
         self.write(*(f"2026-W{w}" for w in range(21, 32)))
@@ -297,16 +323,123 @@ class TestExplicitDigestAccepted(FreshnessCase):
                 selected = dp.select_explicit_digest(self.signals, chosen, TODAY_FOR_NOV_2026)
                 self.assertEqual(selected, [chosen])
 
-    def test_f08_relative_path_through_scripts_dir_form(self) -> None:
+    def test_f08_relative_path_from_scripts_dir(self) -> None:
+        # The workflow runs from scripts/ and passes ../signals/<name>.
         self.write(*NOV_2026)
-        chosen = self.signals / "." / "2026-W47.md"
-        selected = dp.select_explicit_digest(self.signals, chosen, TODAY_FOR_NOV_2026)
-        self.assertEqual(selected, [self.signals / "2026-W47.md"])
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        (self.root / "elsewhere").mkdir()
+        (self.root / "elsewhere" / "2026-W47.md").write_text(FIXTURE_TEXT, encoding="utf-8")
+        original_cwd = os.getcwd()
+        with contextlib.chdir(scripts):
+            self.assertEqual(Path.cwd(), scripts.resolve())
+            selected = dp.select_explicit_digest(
+                self.signals, Path("../signals/2026-W47.md"), TODAY_FOR_NOV_2026
+            )
+            self.assertEqual(selected, [self.signals / "2026-W47.md"])
+            message = self.assert_blocked(
+                TODAY_FOR_NOV_2026, digest_file=Path("../elsewhere/2026-W47.md")
+            )
+            self.assertIn("not directly inside", message)
+        self.assertEqual(os.getcwd(), original_cwd)
 
     def test_f08_fresh_choice_with_partial_set_blocks(self) -> None:
         self.write(*(label for label in NOV_2026 if label != "2026-W48"))
         message = self.assert_blocked(TODAY_FOR_NOV_2026, digest_file=self.signals / "2026-W47.md")
         self.assertIn("unavailable: 2026-W48 (missing)", message)
+
+
+def _raise_for(name: str, exc: BaseException, original):
+    """Wrap a Path method so it raises `exc` for paths whose name is `name`."""
+
+    def wrapper(path: Path, *args, **kwargs):
+        if path.name == name:
+            raise exc
+        return original(path, *args, **kwargs)
+
+    return wrapper
+
+
+class TestFilesystemErrors(FreshnessCase):
+    """REV-001: metadata and path-resolution errors become controlled gate diagnostics."""
+
+    def denied(self) -> PermissionError:
+        return PermissionError(errno.EACCES, "Permission denied")
+
+    def test_default_mode_metadata_error(self) -> None:
+        self.write(*NOV_2026)
+        wrapped = _raise_for("2026-W47.md", self.denied(), Path.lstat)
+        with mock.patch.object(dp.Path, "lstat", autospec=True, side_effect=wrapped):
+            message = self.assert_blocked(TODAY_FOR_NOV_2026)
+        self.assertIn("target month 2026-11", message)
+        self.assertIn("2026-W47 (metadata error: Permission denied)", message)
+
+    def test_default_mode_signals_is_a_file(self) -> None:
+        self.signals.rmdir()
+        self.signals.write_text("not a directory\n", encoding="utf-8")
+        message = self.assert_blocked(TODAY_FOR_NOV_2026)
+        self.assertIn("target month 2026-11", message)
+        self.assertIn("2026-W45 (metadata error: Not a directory)", message)
+
+    def test_default_mode_symlink_loop(self) -> None:
+        self.signals.rmdir()
+        self.signals.symlink_to(self.signals)
+        message = self.assert_blocked(TODAY_FOR_NOV_2026)
+        self.assertIn("target month 2026-11", message)
+        self.assertIn("2026-W45 (metadata error: Too many levels of symbolic links)", message)
+
+    def test_default_mode_invalid_path_bytes(self) -> None:
+        with self.assertRaises(dp.DigestGateError) as ctx:
+            dp.select_month_digests(self.root / "bad\x00dir", TODAY_FOR_NOV_2026)
+        self.assertIn("target month 2026-11", str(ctx.exception))
+        self.assertIn("2026-W45 (metadata error: ValueError)", str(ctx.exception))
+
+    def test_explicit_mode_metadata_error(self) -> None:
+        self.write(*NOV_2026)
+        wrapped = _raise_for("2026-W45.md", self.denied(), Path.lstat)
+        with mock.patch.object(dp.Path, "lstat", autospec=True, side_effect=wrapped):
+            message = self.assert_blocked(
+                TODAY_FOR_NOV_2026, digest_file=self.signals / "2026-W45.md"
+            )
+        self.assertIn("target month 2026-11", message)
+        self.assertIn("failed: metadata error: Permission denied", message)
+
+    def test_explicit_mode_invalid_path_bytes(self) -> None:
+        message = self.assert_blocked(
+            TODAY_FOR_NOV_2026, digest_file=self.root / "bad\x00dir" / "2026-W45.md"
+        )
+        self.assertIn("target month 2026-11", message)
+        self.assertIn("failed: metadata error: ValueError", message)
+
+    def test_explicit_mode_path_resolution_errors(self) -> None:
+        self.write(*NOV_2026)
+        cases = {
+            "oserror": (
+                OSError(errno.ELOOP, "Too many levels of symbolic links"),
+                "path resolution error: Too many levels of symbolic links",
+            ),
+            "runtimeerror": (RuntimeError("Symlink loop"), "path resolution error: RuntimeError"),
+            "valueerror": (ValueError("embedded null"), "path resolution error: ValueError"),
+        }
+        for label, (exc, expected) in cases.items():
+            with self.subTest(case=label):
+                wrapped = _raise_for("signals", exc, Path.resolve)
+                with mock.patch.object(dp.Path, "resolve", autospec=True, side_effect=wrapped):
+                    message = self.assert_blocked(
+                        TODAY_FOR_NOV_2026, digest_file=self.signals / "2026-W45.md"
+                    )
+                self.assertIn("target month 2026-11", message)
+                self.assertIn(expected, message)
+
+    def test_main_reports_metadata_error_in_both_modes(self) -> None:
+        self.signals.rmdir()
+        self.signals.write_text("not a directory\n", encoding="utf-8")
+        for extra in ((), ("--digest-file", str(self.signals / "2026-W45.md"))):
+            with self.subTest(extra=extra):
+                _, stderr = self.run_main_blocked(TODAY_FOR_NOV_2026, *extra)
+                self.assertIn("target month 2026-11", stderr)
+                self.assertIn("metadata error: Not a directory", stderr)
+                self.assertNotIn("Traceback", stderr)
 
 
 class TestMainStopsAtGate(FreshnessCase):
@@ -332,6 +465,19 @@ class TestMainStopsAtGate(FreshnessCase):
         )
         self.assertIn("2026-W47 (missing)", stderr)
 
+    def test_f09_explicit_mode_relative_path_partial_set(self) -> None:
+        self.write(*NOV_2026[:-1])
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        original_cwd = os.getcwd()
+        with contextlib.chdir(scripts):
+            _, stderr = self.run_main_blocked(
+                TODAY_FOR_NOV_2026, "--digest-file", "../signals/2026-W47.md"
+            )
+        self.assertEqual(os.getcwd(), original_cwd)
+        self.assertIn("target month 2026-11", stderr)
+        self.assertIn("unavailable: 2026-W49 (missing)", stderr)
+
     def test_f09_explicit_mode_invalid_week(self) -> None:
         self.write(*NOV_2026)
         _, stderr = self.run_main_blocked(
@@ -340,9 +486,11 @@ class TestMainStopsAtGate(FreshnessCase):
         self.assertIn("not a valid ISO week", stderr)
 
     def test_f10_production_cli_blocks_without_writing(self) -> None:
-        # Real subprocess with the real UTC clock: fixtures hold only old and far-future
-        # weeks, so whatever the current prior month is, its set is unavailable.
-        self.write(*(f"2026-W{w}" for w in range(21, 32)), "2099-W01")
+        # Real subprocess with the real UTC clock. signals/ holds no digest at all, and
+        # every calendar month has at least four Mondays, so no prior month can be
+        # complete regardless of the date the test runs on.
+        self.assertEqual(list(self.signals.iterdir()), [])
+        self.assertTrue(all(len(dp.expected_week_labels(2026, m)) >= 4 for m in range(1, 13)))
         (self.root / "predictions" / "SENTINEL.md").write_text("sentinel\n", encoding="utf-8")
         before = _snapshot(self.root)
         env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
@@ -354,6 +502,7 @@ class TestMainStopsAtGate(FreshnessCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertIn("digest freshness gate blocked drafting", result.stderr)
+        self.assertIn("(missing)", result.stderr)
         self.assertNotIn("ANTHROPIC_API_KEY", result.stderr)
         self.assertNotIn("INFO:", result.stderr)
         self.assertFalse(out_dir.exists())

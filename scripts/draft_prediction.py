@@ -29,6 +29,7 @@ import argparse
 import calendar
 import os
 import re
+import stat
 import sys
 from collections import Counter
 from datetime import UTC, date, datetime
@@ -146,13 +147,27 @@ def expected_week_labels(year: int, month: int) -> list[str]:
     return labels
 
 
+def _error_reason(kind: str, exc: Exception) -> str:
+    """Short diagnostic for a filesystem error, without echoing the path."""
+    detail = getattr(exc, "strerror", None) or type(exc).__name__
+    return f"{kind} error: {detail}"
+
+
 def digest_file_problem(path: Path) -> str | None:
-    """Return why `path` is not a usable digest file, or None if it is usable."""
-    if path.is_symlink():
-        return "symlink"
-    if not path.exists():
+    """Return why `path` is not a usable digest file, or None if it is usable.
+
+    Metadata is read with lstat() so errors such as permission denied, symlink
+    loops or invalid path bytes are reported, not mistaken for a missing file.
+    """
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
         return "missing"
-    if not path.is_file():
+    except (OSError, ValueError) as exc:
+        return _error_reason("metadata", exc)
+    if stat.S_ISLNK(mode):
+        return "symlink"
+    if not stat.S_ISREG(mode):
         return "not a regular file"
     try:
         data = path.read_bytes()
@@ -188,23 +203,34 @@ def select_explicit_digest(signals_dir: Path, digest_file: Path, today: date) ->
     """Validate a --digest-file choice against the same gate, or raise DigestGateError."""
     year, month = prior_month(today)
     name = digest_file.name
+
+    def blocked(reason: str) -> DigestGateError:
+        return DigestGateError(f"target month {year}-{month:02d}: --digest-file {name!r} {reason}")
+
     m = DIGEST_NAME_RE.fullmatch(name)
     if not m:
-        raise DigestGateError(f"--digest-file {name!r} is not a canonical YYYY-Www.md name")
+        raise blocked("is not a canonical YYYY-Www.md name")
     try:
         date.fromisocalendar(int(m.group(1)), int(m.group(2)), 1)
     except ValueError:
-        raise DigestGateError(f"--digest-file {name!r} is not a valid ISO week") from None
-    if digest_file.is_symlink():
-        raise DigestGateError(f"--digest-file {name!r} is a symlink")
-    if digest_file.parent.resolve() != signals_dir.resolve():
-        raise DigestGateError(f"--digest-file {name!r} is not directly inside {signals_dir}")
+        raise blocked("is not a valid ISO week") from None
+    try:
+        is_link = stat.S_ISLNK(digest_file.lstat().st_mode)
+    except FileNotFoundError:
+        is_link = False
+    except (OSError, ValueError) as exc:
+        raise blocked(f"failed: {_error_reason('metadata', exc)}") from None
+    if is_link:
+        raise blocked("is a symlink")
+    try:
+        inside = digest_file.parent.resolve() == signals_dir.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise blocked(f"failed: {_error_reason('path resolution', exc)}") from None
+    if not inside:
+        raise blocked(f"is not directly inside {signals_dir}")
     expected = expected_week_labels(year, month)
     if name.removesuffix(".md") not in expected:
-        raise DigestGateError(
-            f"--digest-file {name!r} is not one of the expected digests for target month "
-            f"{year}-{month:02d} ({', '.join(expected)})"
-        )
+        raise blocked(f"is not one of the expected digests ({', '.join(expected)})")
     select_month_digests(signals_dir, today)
     return [signals_dir / name]
 
