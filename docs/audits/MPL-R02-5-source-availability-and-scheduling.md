@@ -26,8 +26,22 @@ All evidence is read-only:
   It parses the raw JSON as a whole, then inspects only the top-level aggregate
   fields; `signals` is used only for its type and length. It never inspects or
   emits entry content, identifiers, source names, Markdown text or exception text.
-  Its output and this report carry only file names, status and reason codes,
-  aggregate values, and the validated `week` and `fetched_at` values.
+- **CLI output.** The JSON report has these top-level keys:
+  - `schema`: the report format identifier;
+  - `archive_dir`: the archive directory exactly as supplied on the command line;
+  - `archive_provenance`: the fixed statement "supplied directory; canonical status
+    not asserted";
+  - `range`: the requested first and last ISO weeks;
+  - `summary`: counts by pair state, plus `all_expected_pairs_present` and
+    `source_coverage` ("unknown");
+  - `weeks`: one entry per expected week, holding its label, Monday date, the two
+    file names with status and reason codes, the pair state, aggregate values, the
+    validated `week` and `fetched_at` values, consistency checks and issue codes;
+  - `limitations`: fixed explanatory text.
+
+  This report reproduces only the summary, the aggregate values and the validated
+  `week` and `fetched_at` values from that output, for runs against the pinned
+  `signals/` tree and against scratch extracts of pending PR heads.
 - **Strict path and value rules.** The CLI refuses an archive path with a symlink in
   any component, ancestors included, however the path is spelled. Metadata `week`
   values must be real ISO weeks. `fetched_at` must be an extended ISO-8601 date-time
@@ -43,14 +57,18 @@ All evidence is read-only:
   `conclusion`) comes from the GitHub Actions API for workflow `weekly-digest.yml`.
   It covers all 37 runs, 2026-04-27 to 2026-12-21, and every run has
   `run_attempt` = 1. Job/step outcomes and job logs come from the jobs API. From
-  the logs, only the output filename, the error category and counts of per-source
-  status lines were extracted. No source names, URLs or entries were copied.
+  the logs, only the output filename, the error category, counts of per-source
+  status lines and counts of the two fetcher warning forms (section 3.4) were
+  extracted. No source names, URLs, error text or entries were copied.
   Job logs for runs before 2026-09-28 return HTTP 410 (expired) and are recorded
   as unavailable.
 - **Code references.** The pinned blobs are `fetch_signals.py` `1a9b618a93e2`
   and `weekly-digest.yml` `b8a8c2dc172c`. Both are identical at every
-  weekly-digest run head from `bc5c494` (2026-05-18) onward, so every archive
-  examined here was produced under the same collection code and workflow text.
+  weekly-digest run head from `bc5c494` (2026-05-18) onward. Every archive
+  examined here was therefore produced under the same collection code and
+  workflow text. That fetcher's `SOURCES` list has 8 entries. This configured
+  count is code evidence, not evidence of what each run actually attempted
+  (section 3.4).
 
 No workflow was dispatched or re-run. No live source request or model call was made.
 
@@ -188,9 +206,10 @@ as `sources_scanned`.
 
 The archived field therefore counts **sources that returned a nonempty list**. That
 is why the audit CLI reports it as `reported_nonempty_sources`. From the archive
-alone, it cannot tell a failed source from a successful-but-empty one. It also
-records neither the number of sources attempted nor the configured denominator at
-run time.
+alone, it cannot tell a failed source from a successful-but-empty one. The
+archive also records neither the number of sources attempted nor the configured
+denominator; the configured denominator is evidenced separately by code (section
+3.4).
 
 `draft_digest.py` passes this number to the model as "Sources scanned". That
 wording is not evidence of full source coverage. This stage does not change it.
@@ -198,43 +217,84 @@ wording is not evidence of full source coverage. This stage does not change it.
 A higher or lower count does not mean better or worse quality, representative
 coverage, a complete time window, or more or fewer real-world events. Distinct IDs
 are not distinct events. Source-level bias, retention and timestamp semantics
-remain unknown. For every archive, **coverage, attempts, successful-empty
-sources, failed sources and the denominator are unknown.**
+remain unknown. From the archive alone, **coverage, actual attempts,
+successful-empty sources and failed sources are unknown, and the denominator is
+not recorded.**
 
 ### 3.4 Run-log corroboration where logs survive (W40–W52)
 
-Job logs for W40–W52 are still retrievable. They contain the fetcher's summary
-line `N/M sources OK` and one `INFO: [source] k entries` line per configured
-source. Only counts were extracted:
+Job logs for W40–W52 are still retrievable. In each one, the fetcher wrote:
+- a summary line `N/M sources OK`;
+- one `INFO: [source] k entries` line per source it processed.
 
-| Week | Run / job | Log "sources OK" | Per-source lines with 0 entries | `WARN` lines |
-|---|---|---|---:|---:|
-| 2026-W40 | 36423381227 / job 108931325318 | 7/8 | 1 | 1 |
-| 2026-W41 | 37316197667 / job 111783444031 | 7/8 | 1 | 1 |
-| 2026-W42 | 38261086174 / job 114851454525 | 7/8 | 1 | 1 |
-| 2026-W43 | 39247767036 / job 118043792209 | 7/8 | 1 | 1 |
-| 2026-W44 | 40319965087 / job 121562081665 | 7/8 | 1 | 1 |
-| 2026-W45 | 41462961121 / job 125336415949 | 7/8 | 1 | 1 |
-| 2026-W46 | 42639531701 / job 129236594949 | 6/8 | 2 | 1 |
-| 2026-W47 | 43886773168 / job 133366926777 | 7/8 | 1 | 1 |
-| 2026-W48 | 45224276482 / job 137866466329 | 7/8 | 1 | 1 |
-| 2026-W49 | 46480467530 / job 142066079631 | 6/8 | 2 | 1 |
-| 2026-W50 | 47887917324 / job 146869934137 | 6/8 | 2 | 2 |
-| 2026-W51 | 49427053603 / job 152142048817 | 6/8 | 2 | 2 |
-| 2026-W52 | 50816864838 / job 156829048778 | 8/8 | 0 | 0 |
+The pinned fetcher writes warnings in two distinct forms, and they are counted
+separately below:
 
-- **Agreement with the archive.** For W43–W52, the log's numerator equals the
-  archived `sources_scanned` of the pending snapshot. This is consistent but not
-  independent: both come from the same counter.
-- **Run-time denominator.** The logs show 8 configured sources per run.
-  Substituting today's configured list for earlier weeks is not valid. For
-  W21–W39 the logs have expired, so the run-time denominator is **unknown**.
-- **Failure vs empty in the logs.** A `WARN` line marks a request or parse
-  exception. A zero-entry line without a matching `WARN` could be a feed that
-  really was empty, or a parse that yielded no entries without raising (the
-  parser is lenient). The logs cannot tell these apart.
-- **Retention.** These states exist only in time-limited logs, not in the archive.
-  They will become unavailable when the logs expire.
+- **Source-fetch warnings**, `WARN [<source>]: …`, written by `fetch_source()`
+  when a request or a feed parse raises an exception. These concern collection
+  from a source.
+- **Archive-read warnings**, `WARN: could not read <file>: …`, written by
+  `load_seen_ids()` when a local `signals/*.json` file cannot be read or parsed
+  while building the set of previously seen IDs. These concern the repository
+  checkout, not any source.
+
+Only counts were extracted. No source names, URLs or error text were copied:
+
+| Week | Run / job | Log "sources OK" | Per-source lines | Per-source lines with 0 entries | Source-fetch warnings | Archive-read warnings (file named) |
+|---|---|---|---:|---:|---:|---:|
+| 2026-W40 | 36423381227 / job 108931325318 | 7/8 | 8 | 1 | 1 | 1 (`2026-W40-raw.json`) |
+| 2026-W41 | 37316197667 / job 111783444031 | 7/8 | 8 | 1 | 1 | 1 (`2026-W41-raw.json`) |
+| 2026-W42 | 38261086174 / job 114851454525 | 7/8 | 8 | 1 | 1 | 1 (`2026-W42-raw.json`) |
+| 2026-W43 | 39247767036 / job 118043792209 | 7/8 | 8 | 1 | 1 | 1 (`2026-W43-raw.json`) |
+| 2026-W44 | 40319965087 / job 121562081665 | 7/8 | 8 | 1 | 1 | 1 (`2026-W44-raw.json`) |
+| 2026-W45 | 41462961121 / job 125336415949 | 7/8 | 8 | 1 | 1 | 1 (`2026-W45-raw.json`) |
+| 2026-W46 | 42639531701 / job 129236594949 | 6/8 | 8 | 2 | 1 | 1 (`2026-W46-raw.json`) |
+| 2026-W47 | 43886773168 / job 133366926777 | 7/8 | 8 | 1 | 1 | 1 (`2026-W47-raw.json`) |
+| 2026-W48 | 45224276482 / job 137866466329 | 7/8 | 8 | 1 | 1 | 1 (`2026-W48-raw.json`) |
+| 2026-W49 | 46480467530 / job 142066079631 | 6/8 | 8 | 2 | 1 | 1 (`2026-W49-raw.json`) |
+| 2026-W50 | 47887917324 / job 146869934137 | 6/8 | 8 | 2 | 2 | 1 (`2026-W50-raw.json`) |
+| 2026-W51 | 49427053603 / job 152142048817 | 6/8 | 8 | 2 | 2 | 1 (`2026-W51-raw.json`) |
+| 2026-W52 | 50816864838 / job 156829048778 | 8/8 | 8 | 0 | 0 | 1 (`2026-W52-raw.json`) |
+
+**Warnings.**
+- **Archive-read warnings.** Each retained log has exactly one, and it names that
+  run's own output file. The workflow step opens that file with a shell redirect
+  (`> "../signals/<week>-raw.json"`) before `fetch_signals.py` runs. The
+  fetcher's `load_seen_ids()` then globs `signals/*.json` and finds the new,
+  still-empty file. The warning is consistent with that sequence; this inference
+  comes from the code and workflow text, not from a separate diagnostic. It
+  concerns no source, and it is not counted in the source columns.
+- **Source-fetch warnings.** There are 0 to 2 per run. Each marks a request or
+  parse exception for one source in that run.
+
+**Agreement with the archive.** For W43–W52, the log's numerator equals the
+archived `sources_scanned` of the pending snapshot. This is consistent but not
+independent, because both come from the same counter.
+
+**Configured denominator versus actual attempts.**
+- **Configured denominator: 8.** This is evidenced by code. The fetcher blob
+  `1a9b618` at every weekly-digest run head from `bc5c494` (2026-05-18) through
+  `2688bec` defines 8 `SOURCES` entries and loops over all of them.
+- **W40–W52 attempts.** Each retained log has 8 per-source lines and an `N/8`
+  summary. That is direct evidence that the fetcher processed 8 sources in each of
+  these runs.
+- **W21–W39 attempts.** The logs have expired, so actual attempts and per-source
+  outcomes are **unknown**. The code would have attempted 8, but no surviving
+  record shows what happened.
+- **Coverage remains unknown for every week.** Processing 8 configured sources is
+  not complete coverage of any wider population, and it is not evidence about
+  real-world events.
+- **Today's list is not a substitute.** The configured list at today's head must
+  not be used for runs whose code was not checked; the run-head check above is
+  what supports the figure 8.
+
+**Failure vs empty in the logs.** A source-fetch warning marks a request or parse
+exception. A zero-entry line without a matching source-fetch warning could be a
+feed that really was empty, or a parse that yielded no entries without raising
+(the parser is lenient). The logs cannot tell these apart.
+
+**Retention.** These states exist only in time-limited logs, not in the archive.
+They will become unavailable when the logs expire.
 
 ## 4. Schedule and failure observations
 
@@ -312,12 +372,21 @@ source. Only counts were extracted:
 
 The first four scheduled runs (2026-04-27 to 2026-05-18 07:22) failed. The run at
 `7e28a63` predates `scripts/fetch_signals.py` (absent from that tree). The
-canonical W21 archive (`fetched_at` 2026-05-18T12:18:19Z) is close in time to the
-manual `workflow_dispatch` run
+canonical W21 archive (`fetched_at` 2026-05-18T12:18:19Z) was recorded 15 seconds
+after the manual `workflow_dispatch` run
 [26032977819](https://github.com/SHA888/motivation-pattern-log/actions/runs/26032977819)
-(started 12:18:04, success). Its logs have expired, so the association is
-**proximity only**. W21 is therefore the only canonical week whose observed
-producing run is manual rather than scheduled, and even that is unconfirmed.
+started (12:18:04 UTC, success, attempt 1). That run is an **unconfirmed candidate
+producer** of the W21 archive. Its logs have expired, and no retained record names
+its output file. Timing and outcome make it a candidate, but they do not establish
+identity.
+
+Two other runs started in the W21 window:
+- scheduled run 26019403054 (07:22:59 UTC, failure);
+- manual run 26032849778 (12:15:21 UTC, failure).
+
+The producer of the canonical W21 archive is therefore not established. In
+particular, this audit does not claim that W21 came from a manual rather than a
+scheduled run.
 
 ## 5. Limitations
 
@@ -327,10 +396,11 @@ producing run is manual rather than scheduled, and even that is unconfirmed.
   never happened. W40–W42 raw files existed only transiently on the runner.
 - **No coverage claim.** Per-source attempt, success, successful-empty and failure
   states are not in the archive schema. Historical denominators cannot be rebuilt
-  from aggregates. No coverage percentage is computed, and no archive is described
+  from aggregates. The configured count of 8 comes from run-head code. Actual
+  attempts are evidenced only for W40–W52, and coverage is unknown throughout. No coverage percentage is computed, and no archive is described
   as having complete sources.
 - **Run-to-week identity** for W21–W39 is proximity only, because the logs have
-  expired.
+  expired. The W21 manual run is an unconfirmed candidate producer.
 - **Content not inspected.** The Markdown digests are read only to confirm they are
   readable, nonempty UTF-8. Their analytical content is not audited.
 - **Path checks are point-in-time.** The CLI checks the archive path once, before
